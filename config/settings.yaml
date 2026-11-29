@@ -1,0 +1,71 @@
+# CloudNova cleaning pipeline settings.
+# Every business constant lives here, not in code. See specs/clean_invoices_spec.md.
+
+paths:
+  # Relative paths are resolved from the repo root (the folder that holds app/ and config/).
+  raw_csv: data/raw/cloudnova_invoices.csv
+  clean_csv: data/clean/clean_invoices.csv
+  sqlite_db: data/clean/cloudnova.db
+  report_json: data/clean/cleaning_report.json
+
+# List price per seat per month, USD (BUSINESS_CONTEXT.md).
+list_price_usd:
+  starter: 49
+  pro: 99
+  enterprise: 299
+
+# Months billed per invoice. Annual bills 10 months (2 months free).
+months_billed:
+  monthly: 1
+  annual: 10
+
+# Reference FX from BUSINESS_CONTEXT.md, quoted as "1 unit of currency = X USD".
+# ASSUMPTION (see spec): in this export the local amount was generated as
+# USD amount x rate, so we DIVIDE by the rate to get USD. Multiplying would
+# inflate EUR/GBP revenue a second time. Checked: local amount / rate matches
+# list_price x seats x months x (1 - discount) on 5,018 of 5,125 raw rows; the rest are off only by rounding.
+fx_to_usd:
+  usd: 1.0
+  eur: 1.08
+  gbp: 1.27
+fx_method: divide   # divide | multiply
+
+# Values are compared after trimming and lowercasing.
+plan_map:
+  starter: [starter, start, tier 1]
+  pro: [pro, professional, tier 2]
+  enterprise: [enterprise, ent, tier 3]
+
+status_map:
+  paid: [paid, completed, complete, success]
+  pending: [pending, in_review, awaiting]
+  failed: [failed, declined, error]
+  void: [void, cancelled, canceled]
+  refunded: [refund, refunded, charged_back]
+
+billing_cycle_map:
+  monthly: [monthly]
+  annual: [annual, annually, yearly]
+
+payment_method_map:
+  credit_card: [credit_card, credit card]
+  ach: [ach]
+  wire: [wire, wire transfer]
+  invoice: [invoice]
+
+churned_true: ["1", "y", "yes", "true"]
+churned_false: ["0", "n", "no", "false"]
+
+# When two rows share an invoice_id, the status earliest in this list wins.
+status_priority: [paid, refunded, pending, failed, void]
+
+# Statuses that count toward recognized revenue (refunds are negative and net out).
+revenue_statuses: [paid, refunded]
+
+# Dates. Formats tried in order. Slash dates are month first (mm/dd/yyyy);
+# dash dates with the year last are day first (dd-mm-yyyy). A dd-mm-yyyy date
+# where both parts are 12 or less is parsed day first and counted as ambiguous.
+date_formats: ["%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d-%m-%Y", "%b %d %Y"]
+
+# Stop with an error if any category value is not in a map, or any amount/date fails to parse.
+fail_on_unmapped: true
