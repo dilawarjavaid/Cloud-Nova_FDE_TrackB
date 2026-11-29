@@ -122,7 +122,9 @@ csat\_score, latest\_invoice\_date, current\_mrr\_usd (float)
 
 \- Refunds total = sum(amount\_usd) where status = refunded, reported as a negative USD number.
 
-\- Exposed $ = sum(amount\_usd) where status in (pending, failed).
+\- Exposed $ = sum(amount\_usd) where status in (pending, failed). Includes future-dated invoices
+
+&#x20; (invoice\_date after as\_of\_date); say so when reporting it.
 
 \- Top 5 accounts = by account\_name, ranked by paid revenue. CSAT = mean of non-null csat\_score
 
