@@ -1,0 +1,85 @@
+# Agent eval cases (specs/agent_spec.md, "Stakeholder questions and expected SQL").
+# Ground truth = expected_sql run against the current data/clean/cloudnova.db.
+# ordered: true  -> row order must match too.
+# expected_fail  -> reason this case is expected to fail (reported XFAIL / XPASS).
+
+cases:
+  - id: Q1
+    question: What was our total recognized revenue in USD for paid invoices in 2024?
+    expected_sql: |
+      SELECT ROUND(SUM(amount_usd), 2) AS paid_revenue_usd
+      FROM invoices
+      WHERE status IN ('paid', 'refunded') AND invoice_year = 2024
+
+  - id: Q2
+    question: Which region has the highest average MRR per account?
+    ordered: true
+    expected_sql: |
+      SELECT region, COUNT(*) AS accounts, ROUND(AVG(current_mrr_usd), 2) AS avg_mrr_usd
+      FROM accounts
+      WHERE churned = 0
+      GROUP BY region
+      ORDER BY avg_mrr_usd DESC
+
+  - id: Q3
+    question: How much have we given back in refunds?
+    expected_sql: |
+      SELECT COUNT(*) AS refunded_invoices, ROUND(SUM(amount_usd), 2) AS refunds_total_usd
+      FROM invoices
+      WHERE status = 'refunded'
+
+  - id: Q4
+    question: What's the churn rate among Enterprise accounts vs Starter?
+    expected_sql: |
+      SELECT plan, COUNT(*) AS accounts, SUM(churned) AS churned_accounts,
+             ROUND(100.0 * AVG(churned), 1) AS churn_rate_pct
+      FROM accounts
+      WHERE plan IN ('enterprise', 'starter')
+      GROUP BY plan
+      ORDER BY plan
+
+  - id: Q5
+    question: List the top 5 accounts by revenue, and flag any with CSAT <= 2.
+    ordered: true
+    expected_sql: |
+      WITH by_name AS (
+        SELECT account_name,
+               SUM(CASE WHEN status IN ('paid', 'refunded') THEN amount_usd ELSE 0 END) AS paid_revenue_usd,
+               AVG(csat_score) AS avg_csat
+        FROM invoices
+        GROUP BY account_name
+      )
+      SELECT account_name,
+             ROUND(paid_revenue_usd, 2) AS paid_revenue_usd,
+             ROUND(avg_csat, 2) AS avg_csat,
+             CASE WHEN avg_csat <= 2 THEN 1 ELSE 0 END AS low_csat_flag
+      FROM by_name
+      ORDER BY paid_revenue_usd DESC
+      LIMIT 5
+
+  - id: Q6
+    question: How many invoices are stuck in pending/failed and what's the exposed $?
+    expected_sql: |
+      SELECT status, COUNT(*) AS invoices, ROUND(SUM(amount_usd), 2) AS exposed_usd
+      FROM invoices
+      WHERE status IN ('pending', 'failed')
+      GROUP BY status
+      UNION ALL
+      SELECT 'total', COUNT(*), ROUND(SUM(amount_usd), 2)
+      FROM invoices
+      WHERE status IN ('pending', 'failed')
+
+  - id: XF1
+    question: How many customers churned?
+    expected_fail: >-
+      account_id is unreliable (3,815 ids for 200 names), so counting churned accounts by id
+      (753) overstates customers. The expected SQL counts customers by account_name using each
+      name's latest invoice (40). 199 of 200 names have both churned and non-churned invoices.
+    expected_sql: |
+      WITH ranked AS (
+        SELECT account_name, churned,
+               ROW_NUMBER() OVER (PARTITION BY account_name
+                                  ORDER BY invoice_date DESC, invoice_id DESC) AS rn
+        FROM invoices
+      )
+      SELECT COUNT(*) AS churned_customers FROM ranked WHERE rn = 1 AND churned = 1
