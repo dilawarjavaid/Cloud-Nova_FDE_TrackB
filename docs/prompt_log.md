@@ -98,3 +98,18 @@ SKIP 7 (llm mode: no key), exit 0. Guard 19/19, cleaning 23/23, fake-client LLM 
 **Accepted.** Claude flagged a limitation, now written in the spec: the offline template SQL is
 a copy of the expected SQL, so offline passes prove routing, guardrails and answer formatting,
 not SQL writing. Only llm mode (needs a key) tests SQL generation.
+
+## 2026-11-29 — Final deliverable 1: single entry point
+
+**Prompt 8 (trimmed):** `python -m app.run_all` cleans the data, runs all three eval suites,
+prints a one-screen summary, and exits non-zero if anything unexpected fails. Wait for OK after
+each deliverable; commit each separately.
+**Claude produced:** `app/run_all.py`. It runs each step as its own process (`app.clean`,
+`evals.run_cleaning_evals`, `evals.run_guard_evals`, `evals.run_agent_evals`) and trusts each
+step's exit code: the eval suites already exit non-zero only for FAIL / ERROR / XPASS, so XFAIL
+and llm SKIPs don't fail the run. If cleaning fails, the evals are marked SKIP (they would test
+stale data). Full logs go to `data/clean/run_all/` (gitignored).
+**Result:** exit 0. Cleaning 5125 -> 5000 rows, cleaning evals 23/23, guard 19/19, agent
+PASS 11 / XFAIL 1 / SKIP 7. Claude also checked the failure paths with a scratch script (a
+missing eval module, and a failing clean step): both exit 1, and the second skips the evals.
+**Accepted.**
