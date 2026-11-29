@@ -48,15 +48,21 @@ class CleaningError(Exception):
 # ---------------------------------------------------------------- config
 
 def load_config(path: Path) -> dict:
+    """Load settings.yaml and check every key the spec rules depend on is present."""
     if not path.exists():
         raise CleaningError(f"Config file not found: {path}")
     with path.open(encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh)
     for key in ["paths", "list_price_usd", "months_billed", "fx_to_usd", "plan_map",
                 "status_map", "billing_cycle_map", "status_priority", "revenue_statuses",
-                "date_formats"]:
+                "date_formats", "churned_true", "churned_false", "valid_regions",
+                "csat_range", "support_tickets_min", "as_of_date"]:
         if key not in cfg:
             raise CleaningError(f"Config is missing required key '{key}'")
+    try:
+        cfg["as_of_date"] = pd.Timestamp(str(cfg["as_of_date"]))
+    except ValueError as exc:
+        raise CleaningError(f"Config as_of_date is not a date: {cfg['as_of_date']!r}") from exc
     return cfg
 
 
@@ -73,17 +79,48 @@ def invert(mapping: dict[str, list[str]]) -> dict[str, str]:
 # ---------------------------------------------------------------- helpers
 
 def norm_text(s: pd.Series) -> pd.Series:
+    """Spec rule 1: trim and lowercase before mapping."""
     return s.astype("string").str.strip().str.lower()
 
 
+def value_counts(s: pd.Series) -> dict[str, int]:
+    """Counts of each offending value, blanks included and shown as '<blank>', so errors name the value."""
+    return {("<blank>" if pd.isna(k) else str(k)): int(v)
+            for k, v in s.value_counts(dropna=False).items()}
+
+
 def map_category(s: pd.Series, mapping: dict, col: str, report: dict, allow_blank=False) -> pd.Series:
+    """Spec rules 2-4 and 13: map dirty variants to a canonical value; record anything unmapped."""
     lookup = invert(mapping)
     raw = norm_text(s)
     out = raw.map(lookup)
     bad = raw[out.isna() & ~(allow_blank & (raw.fillna("") == ""))]
     if len(bad):
-        report["unmapped_values"][col] = bad.value_counts().to_dict()
+        report["unmapped_values"][col] = value_counts(bad)
     return out
+
+
+def parse_numeric(s: pd.Series, col: str, report: dict, *, required: bool,
+                  integer: bool, valid_range: tuple[float, float] | None = None) -> pd.Series:
+    """Parse a numeric column, recording (never coercing away) bad values.
+
+    Non-numeric values are always recorded. Blanks are recorded when `required`.
+    Non-integers are recorded when `integer`. Values outside `valid_range` are recorded
+    (spec rule 15 for csat_score, rule 17 for support_tickets).
+    """
+    num = pd.to_numeric(s, errors="coerce")
+    bad = s.notna() & num.isna()
+    if required:
+        bad |= s.isna()
+    if integer:
+        bad |= num.notna() & (num % 1 != 0)
+    if valid_range is not None:
+        lo, hi = valid_range
+        bad |= num.notna() & ((num < lo) | (num > hi))
+    if bad.any():
+        report["unmapped_values"][col] = value_counts(s[bad])
+    num = num.where(~bad)
+    return num.round().astype("Int64") if integer else num.astype("Float64")
 
 
 def parse_amount(raw: str) -> float | None:
@@ -99,8 +136,36 @@ def parse_amount(raw: str) -> float | None:
         return None
 
 
+def resolve_duplicates(df: pd.DataFrame, status_priority: list[str], report: dict) -> pd.DataFrame:
+    """Spec rule 9: keep one row per invoice_id.
+
+    Order of preference: status earliest in `status_priority` (refunded > paid > ...),
+    then latest invoice_date, then first in file. Expects `df` in file order (exact
+    duplicates already dropped) with parsed, canonical `status` and `invoice_date`.
+    """
+    priority = {s: i for i, s in enumerate(status_priority)}
+    df = df.reset_index(drop=True)
+    df["_rank"] = df["status"].map(priority).fillna(len(priority))
+    df["_row"] = range(len(df))
+    dup_mask = df["invoice_id"].duplicated(keep=False)
+    groups = df[dup_mask].groupby("invoice_id")
+    report["conflicting_duplicate_groups"] = int(groups.ngroups)
+    report["conflicting_duplicate_groups_status_differs"] = int((groups["status"].nunique() > 1).sum())
+    before = len(df)
+    df = (df.sort_values(["invoice_id", "_rank", "invoice_date", "_row"],
+                         ascending=[True, True, False, True], na_position="last", kind="stable")
+            .drop_duplicates("invoice_id", keep="first")
+            .drop(columns=["_rank", "_row"])
+            .reset_index(drop=True))
+    report["conflicting_duplicates_dropped"] = before - len(df)
+    return df
+
+
 def parse_date(raw, formats: list[str]) -> tuple[date | None, bool]:
-    """Return (date, is_ambiguous). Ambiguous = dd-mm-yyyy where both parts <= 12 and differ."""
+    """Spec rule 8. Return (date, is_ambiguous).
+
+    Ambiguous = dd-mm-yyyy where both parts <= 12 and differ (equal day and month is not ambiguous).
+    """
     if raw is None or pd.isna(raw) or str(raw).strip() == "":
         return None, False
     s = re.sub(r"\s+", " ", str(raw).strip())
@@ -145,15 +210,21 @@ def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict
     df["currency"] = norm_text(df["currency"])
     bad_ccy = df.loc[~df["currency"].isin(cfg["fx_to_usd"].keys()), "currency"]
     if len(bad_ccy):
-        report["unmapped_values"]["currency"] = bad_ccy.value_counts(dropna=False).to_dict()
+        report["unmapped_values"]["currency"] = value_counts(bad_ccy)
+
+    # Spec rule 14: region must be one of the configured values.
     df["region"] = df["region"].str.upper()
+    valid_regions = [str(r).upper() for r in cfg["valid_regions"]]
+    bad_region = df.loc[~df["region"].isin(valid_regions), "region"]
+    if len(bad_region):
+        report["unmapped_values"]["region"] = value_counts(bad_region)
 
     churn_map = {**{v: True for v in cfg["churned_true"]}, **{v: False for v in cfg["churned_false"]}}
     churn_raw = norm_text(df["churned"])
     df["churned"] = churn_raw.map(churn_map).astype("boolean")
     bad_churn = churn_raw[df["churned"].isna()]
     if len(bad_churn):
-        report["unmapped_values"]["churned"] = bad_churn.value_counts(dropna=False).to_dict()
+        report["unmapped_values"]["churned"] = value_counts(bad_churn)
 
     # 3. Emails: fix '_at_', lowercase, flag what is still invalid.
     email = df["contact_email"].str.lower()
@@ -165,21 +236,24 @@ def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict
     report["emails_blank"] = int(email.isna().sum())
     report["emails_still_invalid"] = int((df["email_valid"] == False).sum())  # noqa: E712
 
-    # 4. Numbers.
-    for c in ["seats", "discount_pct", "csat_score", "support_tickets"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["seats"] = df["seats"].astype("Int64")
-    df["csat_score"] = df["csat_score"].astype("Int64")
-    df["support_tickets"] = df["support_tickets"].astype("Int64")
-    df["discount_pct"] = df["discount_pct"].astype("Float64")
-    if df["seats"].isna().any() or df["discount_pct"].isna().any():
-        report["warnings"].append("Some seats or discount_pct values are blank or not numeric")
+    # 4. Numbers. Bad values are recorded and fail the run below, never coerced to null.
+    # seats and discount_pct are required by rule 11 (mrr_usd). csat_score: rule 15.
+    # support_tickets: rule 17 (whole number >= support_tickets_min, never null).
+    df["seats"] = parse_numeric(df["seats"], "seats", report, required=True, integer=True)
+    df["discount_pct"] = parse_numeric(df["discount_pct"], "discount_pct", report,
+                                       required=True, integer=False)
+    lo, hi = cfg["csat_range"]
+    df["csat_score"] = parse_numeric(df["csat_score"], "csat_score", report, required=False,
+                                     integer=True, valid_range=(lo, hi))
+    df["support_tickets"] = parse_numeric(df["support_tickets"], "support_tickets", report,
+                                          required=True, integer=True,
+                                          valid_range=(cfg["support_tickets_min"], float("inf")))
 
     # 5. Amount -> amount_local (keeps sign) -> amount_usd.
     df["amount_local"] = df["amount"].map(parse_amount).astype("Float64")
     bad_amt = df.loc[df["amount_local"].isna(), "amount"]
     if len(bad_amt):
-        report["unmapped_values"]["amount"] = bad_amt.value_counts(dropna=False).to_dict()
+        report["unmapped_values"]["amount"] = value_counts(bad_amt)
     df["fx_rate"] = df["currency"].map(cfg["fx_to_usd"]).astype("Float64")
     df["currency"] = df["currency"].str.upper()
     if cfg.get("fx_method", "divide") == "divide":
@@ -192,31 +266,22 @@ def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict
         parsed = df[col].map(lambda v: parse_date(v, cfg["date_formats"]))
         bad = df.loc[parsed.map(lambda t: t[0] is None) & df[col].notna(), col]
         if len(bad):
-            report["unmapped_values"][col] = bad.value_counts().to_dict()
+            report["unmapped_values"][col] = value_counts(bad)
         df[f"{col}_ambiguous"] = parsed.map(lambda t: t[1]).astype("boolean")
         df[col] = pd.to_datetime(parsed.map(lambda t: t[0]), errors="coerce")
         report[f"{col}_ambiguous"] = int(df[f"{col}_ambiguous"].sum())
-    today = pd.Timestamp(date.today())
-    report["invoice_date_in_future"] = int((df["invoice_date"] > today).sum())
 
     # Fail loudly before deduplicating on bad data.
     if report["unmapped_values"] and cfg.get("fail_on_unmapped", True):
         raise CleaningError("Unmapped values found (add them to config/settings.yaml or fix the "
                             f"spec): {json.dumps(report['unmapped_values'], default=str)}")
 
-    # 7. Conflicting duplicates: same invoice_id, keep the row with the best status.
-    priority = {s: i for i, s in enumerate(cfg["status_priority"])}
-    df["_rank"] = df["status"].map(priority).fillna(len(priority))
-    dup_mask = df["invoice_id"].duplicated(keep=False)
-    groups = df[dup_mask].groupby("invoice_id")
-    report["conflicting_duplicate_groups"] = int(groups.ngroups)
-    report["conflicting_duplicate_groups_status_differs"] = int((groups["status"].nunique() > 1).sum())
-    before = len(df)
-    df = (df.sort_values(["invoice_id", "_rank"], kind="stable")
-            .drop_duplicates("invoice_id", keep="first")
-            .drop(columns="_rank")
-            .reset_index(drop=True))
-    report["conflicting_duplicates_dropped"] = before - len(df)
+    # 7. Conflicting duplicates (spec rule 9).
+    df = resolve_duplicates(df, cfg["status_priority"], report)
+
+    # Spec rule 16: future-dated invoices are counted against a fixed as_of_date, not dropped.
+    report["as_of_date"] = cfg["as_of_date"].date().isoformat()
+    report["invoice_date_in_future"] = int((df["invoice_date"] > cfg["as_of_date"]).sum())
 
     # 8. Derived business columns.
     months = df["billing_cycle"].map(cfg["months_billed"])
@@ -234,12 +299,16 @@ def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict
         report["warnings"].append(f"Paid invoices with a negative amount: {neg_paid['invoice_id'].tolist()}")
     pos_refund = df[(df["status"] == "refunded") & (df["amount_local"] > 0)]
     report["positive_amount_on_refunded"] = len(pos_refund)
+    if len(pos_refund):
+        report["warnings"].append("Refunded invoices with a positive amount (would add to revenue): "
+                                  f"{pos_refund['invoice_id'].tolist()}")
     report["amount_mismatch_vs_pricing"] = int((~df["amount_matches_pricing"].fillna(False)).sum())
 
     if df["invoice_id"].duplicated().any():
         raise CleaningError("invoice_id is still not unique after dedup")
 
-    # 9. Accounts: state from each account's latest invoice.
+    # 9. Accounts (spec rule 12): every column from each account's latest invoice;
+    #    current_mrr_usd = mrr_usd, or 0 if churned.
     latest = (df.sort_values(["account_id", "invoice_date", "invoice_id"])
                 .groupby("account_id", as_index=False).tail(1))
     accounts = latest[["account_id", "account_name", "region", "industry", "plan", "billing_cycle",
@@ -301,10 +370,11 @@ def print_report(r: dict) -> None:
         f"Rows out (one per invoice_id):         {r['rows_out']}",
         f"Ambiguous invoice dates (dd-mm, day first): {r['invoice_date_ambiguous']}",
         f"Ambiguous signup dates (dd-mm, day first):  {r['signup_date_ambiguous']}",
-        f"Invoice dates in the future:           {r['invoice_date_in_future']}",
+        f"Invoice dates after {r['as_of_date']}:      {r['invoice_date_in_future']}",
         f"Emails fixed (_at_ -> @):              {r['emails_fixed_at']}",
         f"Emails blank / still invalid:          {r['emails_blank']} / {r['emails_still_invalid']}",
         f"Paid rows with negative amount:        {r['negative_amount_on_paid']}",
+        f"Refunded rows with positive amount:    {r['positive_amount_on_refunded']}",
         f"Amounts that don't match pricing:      {r['amount_mismatch_vs_pricing']}",
         f"Unmapped values:                       {r['unmapped_values'] or 'none'}",
         f"Accounts (account_id) / account names: {r['accounts']} / {r['account_names']}",
