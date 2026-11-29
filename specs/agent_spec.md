@@ -7,12 +7,23 @@ Finance asks a revenue question in plain English. The agent turns it into one re
 query over `data/clean/cloudnova.db`, runs it, and shows the SQL, the result table and a one-line
 answer, so every number can be traced back to the query that produced it.
 
+## Modes
+- **LLM mode**: used when `ANTHROPIC_API_KEY` is set. The model writes the SQL, as described
+  under "Model and API".
+- **Offline mode**: used when the key is not set, or when `--offline` is passed. No API calls.
+  The question is keyword-matched to one of the six stakeholder SQL templates
+  (see "Offline mode"). The output starts with `offline mode: template <name>`. A question that
+  doesn't match exactly one template gets a clear "I can't answer that offline" message and
+  exit 3. The agent never guesses.
+
 ## Interface
 ```
 python -m app.ask "your question"
+python -m app.ask --offline "your question"     # force offline mode even with a key
 ```
 Output, in this order:
 ```
+offline mode: template <name>        (offline mode only)
 SQL:
   SELECT ...
 RESULT (N rows[, truncated to max_rows]):
@@ -26,7 +37,7 @@ Exit codes:
 | 0 | Answered |
 | 1 | Setup or API error (missing `.env` / key, missing DB, bad config, API unreachable or rejecting the call) |
 | 2 | SQL rejected by a guardrail, or failed to run after the retry |
-| 3 | Model said the question can't be answered from the schema, or the model refused |
+| 3 | Model said the question can't be answered from the schema, the model refused, or (offline) no single template matched |
 
 ## Model and API
 - Anthropic Python SDK (`anthropic`), calling the Messages API directly. This is a fixed
@@ -46,10 +57,27 @@ Exit codes:
   result table. When a metric definition carries a scope note that applies (e.g. exposed $
   includes future-dated invoices), the answer says so.
 
+## Offline mode
+- Templates live in `config/sql_templates.yaml` (path in `agent.offline_templates`). Each one
+  holds a name, the stakeholder question, keyword groups, allowed filters, the SQL and a one-line
+  answer sentence.
+- **Matching**: lower case, whole words, and a trailing `*` means "word starting with". A
+  template matches only if every keyword group has at least one of its terms in the question.
+- **Exactly one** template must match. If none or several match, the agent refuses.
+- **No silent filters**: if the question mentions a filter term (region, plan, status, billing
+  cycle, from `filter_terms`) or a year that the template doesn't already apply (`allows`), the
+  agent refuses. Answering would drop that filter.
+- The template SQL runs through the same guardrails as LLM SQL.
+- The one-line answer is the template's answer sentence filled from the result rows. There is
+  no LLM in this path.
+- The refusal message names the reason (no match, several matches, or the unsupported
+  filter) and says that setting `ANTHROPIC_API_KEY` enables the LLM.
+
 ## Secrets
 - The key is read from `ANTHROPIC_API_KEY` in `.env` (loaded with `python-dotenv`) and passed
   explicitly to the client. It is never hardcoded, never in config, never printed or logged.
-- Missing or empty key: exit 1 with "ANTHROPIC_API_KEY is not set in .env".
+- No key means offline mode, not an error. In LLM-only paths (the `llm` eval mode) a missing
+  key is reported as a skip with the reason.
 - Commit `.env.example` with `ANTHROPIC_API_KEY=` (empty). `.env` is already gitignored.
 
 ## Prompt (system prompt, built at runtime so it can't drift)
@@ -100,6 +128,7 @@ agent:
   query_timeout_s: 10
   max_sql_retries: 1
   metrics_spec: specs/clean_invoices_spec.md
+  offline_templates: config/sql_templates.yaml
 ```
 The DB path reuses `paths.sqlite_db`.
 
@@ -107,6 +136,7 @@ The DB path reuses `paths.sqlite_db`.
 - `app/ask.py`: CLI entry point (argparse) and output formatting
 - `app/sql_guard.py`: guardrails 1–5; pure functions, so they can be tested without the API
 - `app/prompt.py`: builds the system prompt (schema + metric definitions)
+- `app/offline.py` + `config/sql_templates.yaml`: offline mode (template matching and answers)
 - `evals/agent_cases.yaml`: the six questions below with their expected SQL, plus one
   expected-fail case
 - `evals/run_agent_evals.py`: for each case, runs the expected SQL (ground truth) and the agent,
@@ -123,6 +153,16 @@ The DB path reuses `paths.sqlite_db`.
   and extra agent columns are allowed. Row order is compared only for cases marked `ordered`.
 - Expected-fail cases are reported as XFAIL when they fail and as XPASS (counted as a problem
   to look at) when they unexpectedly pass.
+- **Two modes.** Every case always runs in **offline** mode, with no key and no API calls. It
+  runs in **llm** mode only when `ANTHROPIC_API_KEY` is set; otherwise each llm case is
+  reported as SKIP with the reason.
+- **Offline must-refuse cases** (`offline_must_refuse` in `agent_cases.yaml`) are questions
+  close to a template whose answer would drop a filter or answer a different question: another
+  year, a region, a plan, an uncovered plan, an unknown metric. Each passes only if offline mode
+  refuses it.
+- **Limitation**: the offline template SQL is an independent copy of the expected SQL, so
+  offline passes prove routing, the guardrails and answer formatting, not SQL writing. Only
+  llm mode tests SQL generation.
 - The one-line answer is not graded automatically. It is printed for review.
 - Each full agent eval run costs about 12 API calls; the runner prints the token usage.
 - Guardrail evals (no API): `DROP`, `INSERT`, `ATTACH`, `PRAGMA`, two statements, a
@@ -228,7 +268,9 @@ WITH ranked AS (
 )
 SELECT COUNT(*) AS churned_customers FROM ranked WHERE rn = 1 AND churned = 1;
 ```
-This case documents a known data limitation; it is not a target to make pass.
+This case documents a known data limitation; it is not a target to make pass. In offline mode
+it fails because no template matches (the agent refuses rather than guessing), which also counts
+as XFAIL.
 
 ## Out of scope
 Multi-turn chat, charts, writing to the DB, answering from anything other than the two tables.
