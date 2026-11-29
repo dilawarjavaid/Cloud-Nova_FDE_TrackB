@@ -129,3 +129,20 @@ guard). Also includes component, exit-code and eval tables, and the known limits
 **Caveat:** no Node or Mermaid CLI on this machine, so the diagram wasn't rendered locally. It
 uses conservative syntax (quoted labels, standard shapes); check it renders on GitHub.
 **Accepted.**
+
+## 2026-11-29 — Final deliverable 3: README
+
+**Prompt 10 (trimmed):** README.md for a non-technical finance lead with 3 minutes: what this is,
+Windows quick start (mention offline mode), the six answers as a table, key decisions (FX divide,
+dates, dedup priority, revenue), known limitations (account_id / expected-fail eval, ambiguous
+dates, offline covers six questions, future-dated invoices), how it was built, next steps.
+Log, commit, push.
+**Claude produced:** `README.md` (~870 words). Before writing, it checked that the quick-start
+question ("What was total paid revenue in 2024?") routes offline (template paid_revenue_2024,
+$27,823,962.36). After drafting, it checked every number against cleaning_report.json and the
+eval output.
+**Claude corrected itself:** the first draft repeated the config comment "5,018 of 5,125 rows
+match pricing; the rest are rounding", which was never verified. It was replaced with the
+verified report figure: 0 of 5,000 cleaned invoices miss list pricing by more than $1. Also
+fixed refunds to show as a negative number (per the metric definition) and a date typo.
+**Accepted.**
