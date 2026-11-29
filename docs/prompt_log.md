@@ -80,3 +80,21 @@ rule is spelled out (column order ignored, extra agent columns allowed).
 Claude also removed an account_id warning it had added to the prompt, because the spec didn't
 list it and it would have steered the expected-fail case.
 **Not run yet (by my instruction):** the live agent evals.
+
+## 2026-11-29 — Offline mode (no API key)
+
+**Prompt 7 (trimmed):** I don't have an Anthropic API key. If ANTHROPIC_API_KEY is set, use the
+LLM; otherwise fall back to offline mode: keyword-match the six stakeholder SQL templates, print
+"offline mode: template <name>", run it; unknown questions get a clear "I can't answer that
+offline", never a guess. Agent evals run offline with no key and test the LLM path only when a
+key is present (skip with a reason). Run the evals, log, commit.
+**Claude produced:** `config/sql_templates.yaml` (6 templates: keyword groups, allowed filters,
+SQL, answer sentence), `app/offline.py` (exactly-one-match rule; refuses if the question
+mentions a year/region/plan/status filter the template doesn't apply), `--offline` flag and
+auto mode selection in `app/ask.py`, eval runner with offline + llm modes and 5
+`offline_must_refuse` cases (2023 revenue, EMEA refunds, MRR for enterprise, Pro churn, NPS).
+**Result (no key):** `python -m evals.run_agent_evals` -> PASS 11, XFAIL 1 (XF1 refused offline),
+SKIP 7 (llm mode: no key), exit 0. Guard 19/19, cleaning 23/23, fake-client LLM flow unchanged.
+**Accepted.** Claude flagged a limitation, now written in the spec: the offline template SQL is
+a copy of the expected SQL, so offline passes prove routing, guardrails and answer formatting,
+not SQL writing. Only llm mode (needs a key) tests SQL generation.
