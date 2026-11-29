@@ -113,3 +113,19 @@ stale data). Full logs go to `data/clean/run_all/` (gitignored).
 PASS 11 / XFAIL 1 / SKIP 7. Claude also checked the failure paths with a scratch script (a
 missing eval module, and a failing clean step): both exit 1, and the second skips the evals.
 **Accepted.**
+
+## 2026-11-29 — Final deliverable 2: architecture doc
+
+**Prompt 9 (trimmed):** OK on run_all. Add `python -m app.run_all` to CLAUDE.md "How to run".
+Write docs/architecture.md with a Mermaid diagram that matches the real code (raw CSV ->
+clean.py -> SQLite -> ask.py (LLM or offline templates) -> sql_guard -> answer, plus evals),
+commit each change separately, push.
+**Claude produced:** the CLAUDE.md line (own commit), then `docs/architecture.md`. Before drawing,
+it pulled the real imports and I/O calls from the code. The diagram therefore shows details the
+plan didn't: the schema is read through an *unguarded* read-only connection in prompt building,
+the metric definitions feed both LLM calls, SQLite errors loop back to call 1 once, and the
+evals touch the code at the actual seams (clean(), sql_guard, ask(), expected SQL through the
+guard). Also includes component, exit-code and eval tables, and the known limits.
+**Caveat:** no Node or Mermaid CLI on this machine, so the diagram wasn't rendered locally. It
+uses conservative syntax (quoted labels, standard shapes); check it renders on GitHub.
+**Accepted.**
