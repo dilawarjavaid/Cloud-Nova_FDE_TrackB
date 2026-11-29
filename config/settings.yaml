@@ -84,3 +84,13 @@ date_formats: ["%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d-%m-%Y", "%b %d %Y"]
 
 # Stop with an error if any category value is not in a map, or any amount/date fails to parse.
 fail_on_unmapped: true
+
+# NL-to-SQL agent (specs/agent_spec.md). The DB path reuses paths.sqlite_db.
+agent:
+  model: claude-opus-5-5        # claude-opus-5-5 | claude-sonnet-5-5
+  effort: medium                # low | medium | high | xhigh | max
+  max_tokens: 16000             # per API call; thinking tokens count toward it
+  max_rows: 200                 # rows shown; more are marked "truncated"
+  query_timeout_s: 10           # abort a query that runs longer than this
+  max_sql_retries: 1            # times a failing query's error is sent back for a fix
+  metrics_spec: specs/clean_invoices_spec.md
