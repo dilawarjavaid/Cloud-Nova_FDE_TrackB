@@ -44,3 +44,39 @@ support_tickets parsed as required / integer / >= min, eval case for blank, -1 a
 Pipeline exit 0 (counts unchanged), 23/23 evals pass.
 **My override:** Claude had left blank support_tickets as null because the spec was silent;
 I made it a hard rule (never null).
+
+## 2026-11-29 — NL-to-SQL agent: spec, build, evals
+
+**Prompt 5 (trimmed):** Write specs/agent_spec.md before any code: question in; SQL, result table
+and one-line answer out; Anthropic API (claude-opus-5-5 or claude-sonnet-5-5), key from
+ANTHROPIC_API_KEY in .env; prompt includes schema + metric definitions; read-only single SELECT,
+row limit, clear error on bad SQL; `python -m app.ask "..."`; exact SQL for the six questions.
+**Claude produced:** spec with a two-call workflow (SQL via structured output, then a one-line
+answer), guardrails (single statement, SELECT/WITH only, read-only URI + query_only + authorizer,
+fetchmany row limit, time limit, one retry on SQLite errors), and the six expected queries, all
+run read-only against the DB first. It proposed a server-side refusal fallback, effort medium,
+and flagged the Q5 and Q6 interpretation questions.
+
+**I decided (overrides):**
+- **Rejected the refusal fallback**: fewer moving parts; a refusal must surface as a clear error (exit 3).
+- Effort medium, kept in config.
+- Q5 keeps mean CSAT per account name; the other reading (any invoice rated <= 2) is noted as a
+  limitation in the spec.
+- Q6 exposure includes future-dated pending/failed invoices. Stated in the agent spec, in the
+  cleaning spec's metric definition (so it reaches the prompt) and in the answer prompt.
+- Approved anthropic + python-dotenv; `.env.example` gets an empty ANTHROPIC_API_KEY.
+- Asked for one **expected-fail** eval: "How many customers churned?". The agent counts
+  account_id rows (753) while customers by account_name number 40 churned; 199 of 200 names have
+  both churned and non-churned invoices.
+
+**Prompt 6:** Build app/ask.py and evals/run_agent_evals.py, don't run the agent evals, log, commit.
+**Claude produced:** `app/ask.py`, `app/sql_guard.py`, `app/prompt.py`, `agent:` config block,
+`evals/agent_cases.yaml` (6 cases + XF1), `evals/run_agent_evals.py` (PASS/FAIL/XFAIL/XPASS,
+`--dry-run` for ground truth without API calls), `evals/run_guard_evals.py`.
+Verified without the API: guard evals 19/19, agent-eval dry run reproduces the spec values,
+the missing-key path exits 1, and a fake-client run covers retry, guard, unanswerable and refusal.
+Small spec additions made while building: exit code 1 also covers API errors; the comparison
+rule is spelled out (column order ignored, extra agent columns allowed).
+Claude also removed an account_id warning it had added to the prompt, because the spec didn't
+list it and it would have steered the expected-fail case.
+**Not run yet (by my instruction):** the live agent evals.
