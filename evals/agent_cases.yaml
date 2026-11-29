@@ -2,6 +2,7 @@
 # Ground truth = expected_sql run against the current data/clean/cloudnova.db.
 # ordered: true  -> row order must match too.
 # expected_fail  -> reason this case is expected to fail (reported XFAIL / XPASS).
+# Cases run in offline mode always, and in llm mode only when ANTHROPIC_API_KEY is set.
 
 cases:
   - id: Q1
@@ -83,3 +84,22 @@ cases:
         FROM invoices
       )
       SELECT COUNT(*) AS churned_customers FROM ranked WHERE rn = 1 AND churned = 1
+
+# Offline mode must refuse these (never guess). Each is close to a template but answering
+# with it would silently drop a filter or answer a different question.
+offline_must_refuse:
+  - id: R1
+    question: What was our total recognized revenue in USD for paid invoices in 2023?
+    why: the 2024 revenue template can't filter by 2023
+  - id: R2
+    question: How much have we refunded to EMEA customers?
+    why: the refunds template is all regions; it can't filter by EMEA
+  - id: R3
+    question: Which region has the highest average MRR for enterprise accounts?
+    why: the MRR-by-region template can't filter by plan
+  - id: R4
+    question: What's the churn rate for Pro accounts?
+    why: the churn template only covers enterprise vs starter
+  - id: R5
+    question: What is our NPS?
+    why: no template (and no column) for NPS

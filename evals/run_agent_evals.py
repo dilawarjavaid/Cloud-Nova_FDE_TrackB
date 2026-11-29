@@ -1,16 +1,23 @@
-"""Agent evals: the six stakeholder questions plus one expected-fail case.
+"""Agent evals: the six stakeholder questions plus one expected-fail case, in two modes.
 
 Implements specs/agent_spec.md, "Evals". For each case in evals/agent_cases.yaml:
   - ground truth = expected_sql run (through the same guardrails) on data/clean/cloudnova.db
   - the agent (app.ask) answers the question; its result table is compared with the truth
 
+Modes:
+  - offline: always runs, no key and no API calls. Also checks that questions in
+    `offline_must_refuse` are refused rather than guessed.
+  - llm: runs only when ANTHROPIC_API_KEY is set (about 2 API calls per case);
+    otherwise every LLM case is reported as SKIP with the reason.
+
 Run from the repo root:
-    python -m evals.run_agent_evals             # calls the API: about 2 calls per case
+    python -m evals.run_agent_evals                 # offline, plus llm if a key is set
+    python -m evals.run_agent_evals --mode offline
     python -m evals.run_agent_evals --only Q1 Q3
-    python -m evals.run_agent_evals --dry-run   # ground truth only, no API calls
+    python -m evals.run_agent_evals --dry-run       # ground truth only
 
 Statuses: PASS, FAIL, ERROR (agent raised), XFAIL (expected fail, failed), XPASS (expected
-fail, passed - look at it). Exit code is 0 only when there is no FAIL, ERROR or XPASS.
+fail, passed - look at it), SKIP. Exit code is 0 only when there is no FAIL, ERROR or XPASS.
 """
 
 from __future__ import annotations
@@ -21,7 +28,8 @@ from pathlib import Path
 
 import yaml
 
-from app.ask import AskResult, SetupError, ask, build_context, load_agent_config
+from app.ask import (AgentContext, AskResult, SetupError, UnanswerableError, api_key, ask,
+                     build_context, load_agent_config)
 from app.clean import DEFAULT_CONFIG
 from app.sql_guard import QueryResult, open_readonly, run_query
 
@@ -89,14 +97,17 @@ def compare(expected_rows: list[tuple], actual_rows: list[tuple], ordered: bool)
 
 # ---------------------------------------------------------------- runner
 
-def load_cases(only: list[str] | None) -> list[dict]:
-    cases = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))["cases"]
+def load_cases(only: list[str] | None) -> tuple[list[dict], list[dict]]:
+    """Return (cases, offline_must_refuse), filtered by --only ids."""
+    data = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))
+    cases, refuse = data["cases"], data.get("offline_must_refuse", [])
     if only:
         wanted = {c.upper() for c in only}
         cases = [c for c in cases if c["id"].upper() in wanted]
-        if not cases:
+        refuse = [c for c in refuse if c["id"].upper() in wanted]
+        if not cases and not refuse:
             raise SystemExit(f"No cases match {only}")
-    return cases
+    return cases, refuse
 
 
 def ground_truth(case: dict, db_path: Path, agent_cfg: dict) -> QueryResult:
@@ -120,16 +131,60 @@ def self_test() -> None:
     assert not compare([(None,)], [(0,)], True)[0]
 
 
+def run_case(ctx: AgentContext, case: dict, truth: QueryResult, tally: dict) -> None:
+    """Run one stakeholder case in ctx.mode, print it and count its status."""
+    xfail = case.get("expected_fail")
+    result: AskResult | None = None
+    try:
+        result = ask(ctx, case["question"])
+        passed, why = compare(truth.rows, result.rows, bool(case.get("ordered")))
+        status = ("XPASS" if passed else "XFAIL") if xfail else ("PASS" if passed else "FAIL")
+    except Exception as exc:  # noqa: BLE001 - every case must report, not crash the run
+        why = f"{type(exc).__name__}: {exc}"
+        status = "XFAIL" if xfail else "ERROR"
+    tally[status] = tally.get(status, 0) + 1
+    print(f"{status:5}  [{ctx.mode}] {case['id']}: {case['question']}")
+    print(f"       {why}")
+    if xfail:
+        print(f"       expected-fail reason: {' '.join(str(xfail).split())}")
+    if result is not None:
+        tally["tokens_in"] = tally.get("tokens_in", 0) + result.input_tokens
+        tally["tokens_out"] = tally.get("tokens_out", 0) + result.output_tokens
+        if result.template:
+            print(f"       offline mode: template {result.template}")
+        print("       agent SQL: " + " ".join(result.sql.split()))
+        print(f"       answer: {result.answer}")
+        if result.sql_errors:
+            print(f"       SQL errors before the fix: {result.sql_errors}")
+
+
+def run_must_refuse(ctx: AgentContext, case: dict, tally: dict) -> None:
+    """Offline mode must refuse this question (never guess)."""
+    try:
+        result = ask(ctx, case["question"])
+        status, why = "FAIL", f"answered with template {result.template} instead of refusing"
+    except UnanswerableError as exc:
+        status, why = "PASS", f"refused: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        status, why = "ERROR", f"{type(exc).__name__}: {exc}"
+    tally[status] = tally.get(status, 0) + 1
+    print(f"{status:5}  [offline] {case['id']} must refuse: {case['question']}")
+    print(f"       {why}")
+    print(f"       why it must refuse: {case['why']}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--only", nargs="+", metavar="ID", help="run only these case ids")
+    parser.add_argument("--mode", choices=["both", "offline", "llm"], default="both",
+                        help="which mode(s) to run (llm is skipped without a key)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="run the expected SQL only (no API calls)")
+                        help="run the expected SQL only (no agent, no API calls)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args(argv)
 
     self_test()
-    cases = load_cases(args.only)
+    cases, must_refuse = load_cases(args.only)
     agent_cfg, db_path = load_agent_config(args.config)
     truths = {c["id"]: ground_truth(c, db_path, agent_cfg) for c in cases}
 
@@ -143,39 +198,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nDry run: {len(cases)} cases, ground truth only, no API calls.")
         return 0
 
-    try:
-        ctx = build_context(args.config)
-    except SetupError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    counts: dict[str, int] = {}
-    tokens_in = tokens_out = 0
-    for c in cases:
-        truth, xfail = truths[c["id"]], c.get("expected_fail")
-        result: AskResult | None = None
+    tally: dict = {}
+    modes = ["offline", "llm"] if args.mode == "both" else [args.mode]
+    for mode in modes:
+        print(f"\n=== {mode} mode ===")
+        if mode == "llm" and not api_key():
+            reason = "ANTHROPIC_API_KEY is not set in .env, so the LLM path can't be tested"
+            for c in cases:
+                print(f"SKIP   [llm] {c['id']}: {c['question']}\n       {reason}")
+            tally["SKIP"] = tally.get("SKIP", 0) + len(cases)
+            continue
         try:
-            result = ask(ctx, c["question"])
-            passed, why = compare(truth.rows, result.rows, bool(c.get("ordered")))
-            status = ("XPASS" if passed else "XFAIL") if xfail else ("PASS" if passed else "FAIL")
-        except Exception as exc:  # noqa: BLE001 - every case must report, not crash the run
-            why = f"{type(exc).__name__}: {exc}"
-            status = "XFAIL" if xfail else "ERROR"
-        counts[status] = counts.get(status, 0) + 1
-        print(f"{status:5}  {c['id']}: {c['question']}")
-        print(f"       {why}")
-        if xfail:
-            print(f"       expected-fail reason: {' '.join(str(xfail).split())}")
-        if result is not None:
-            tokens_in, tokens_out = tokens_in + result.input_tokens, tokens_out + result.output_tokens
-            print("       agent SQL: " + " ".join(result.sql.split()))
-            print(f"       answer: {result.answer}")
-            if result.sql_errors:
-                print(f"       SQL errors before the fix: {result.sql_errors}")
+            ctx = build_context(args.config, mode=mode)
+        except SetupError as exc:
+            print(f"ERROR  [{mode}] could not start: {exc}")
+            tally["ERROR"] = tally.get("ERROR", 0) + 1
+            continue
+        for c in cases:
+            run_case(ctx, c, truths[c["id"]], tally)
+        if mode == "offline":
+            for c in must_refuse:
+                run_must_refuse(ctx, c, tally)
 
-    print("\n" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
-          + f"  |  tokens in {tokens_in:,}, out {tokens_out:,}  |  model {agent_cfg['model']}")
-    bad = sum(counts.get(s, 0) for s in ("FAIL", "ERROR", "XPASS"))
+    statuses = {k: v for k, v in tally.items() if not k.startswith("tokens")}
+    print("\n" + ", ".join(f"{k} {v}" for k, v in sorted(statuses.items()))
+          + f"  |  API tokens in {tally.get('tokens_in', 0):,}, out {tally.get('tokens_out', 0):,}"
+          + (f"  |  model {agent_cfg['model']}" if "llm" in modes and api_key() else ""))
+    bad = sum(tally.get(s, 0) for s in ("FAIL", "ERROR", "XPASS"))
     return 1 if bad else 0
 
 
