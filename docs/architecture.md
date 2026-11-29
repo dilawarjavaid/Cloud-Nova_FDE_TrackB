@@ -65,13 +65,15 @@ flowchart TD
     LLM2 --> OUT
     FMT --> OUT
 
-    subgraph evals["Evals: python -m app.run_all runs every step below"]
+    subgraph evals["Evals: python -m app runs every step below"]
+        MAIN(["python -m app<br/>app/__main__.py"])
         RUNALL["app/run_all.py<br/>one process per step,<br/>exit 1 on any unexpected failure"]
         CE["evals/run_cleaning_evals.py<br/>23 cases"]
         GE["evals/run_guard_evals.py<br/>19 checks, no API"]
         AE["evals/run_agent_evals.py + agent_cases.yaml<br/>offline always, llm only with a key,<br/>XF1 expected fail, R1 to R5 must refuse"]
     end
 
+    MAIN --> RUNALL
     RUNALL --> CLEAN
     RUNALL --> CE
     RUNALL --> GE
@@ -93,7 +95,7 @@ flowchart TD
 | LLM path | `app/ask.py` | Call 1 writes SQL (structured output), call 2 writes the one-line answer; one retry on SQLite errors; no refusal fallback | `.env`, `settings.yaml` | stdout |
 | Offline path | `app/offline.py` | Keyword-routes to exactly one of six templates; refuses unknown, ambiguous or unsupported-filter questions | `sql_templates.yaml` | — |
 | Guardrails | `app/sql_guard.py` | Single statement, SELECT/WITH only, read-only connection with authorizer, row and time limits | `cloudnova.db` | — |
-| Entry point | `app/run_all.py` | Runs clean and the three eval suites as subprocesses and prints the summary | — | `data/clean/run_all/*.log` |
+| Entry point | `app/__main__.py` → `app/run_all.py` | `python -m app` (or `python -m app.run_all`) runs clean and the three eval suites as subprocesses and prints the summary | — | `data/clean/run_all/*.log` |
 
 **Mode choice** (`build_context` in `app/ask.py`): LLM mode when `ANTHROPIC_API_KEY` is set,
 offline mode when it isn't or when `--offline` is passed. Both modes send their SQL through the
@@ -110,7 +112,7 @@ error; 3 can't answer (offline no match, `answerable=false`, or a model refusal)
 | `evals/run_guard_evals.py` | Writes, `ATTACH`, `PRAGMA`, smuggled statements, comment tricks, runaway CTE, bad SQL, row limit | none |
 | `evals/run_agent_evals.py` | Six stakeholder questions against ground-truth SQL; XF1 expected fail; R1–R5 offline must-refuse | llm mode only (~2 per case), skipped without a key |
 
-`run_all` treats XFAIL and llm SKIPs as expected. FAIL, ERROR and XPASS fail the run.
+`python -m app` / `run_all` treats XFAIL and llm SKIPs as expected. FAIL, ERROR and XPASS fail the run.
 
 ## Known limits, visible in the design
 - **Offline evals are partly circular.** The offline evals pass because the template SQL is a

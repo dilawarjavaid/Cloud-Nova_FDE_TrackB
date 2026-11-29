@@ -12,9 +12,11 @@ behind it, so any number can be checked.
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python -m app.run_all                                   # cleans the data and runs every check
+python -m app                                           # one command: cleans the data and runs every check
 python -m app.ask "What was total paid revenue in 2024?"
 ```
+`python -m app` is the same as `python -m app.run_all`. It prints a one-screen summary and
+exits with an error if anything unexpected fails.
 **No API key needed.** Without one, the agent runs in **offline mode**: it recognises the six
 questions below and answers them from fixed, reviewed SQL. It prints `offline mode: template <name>`,
 and if it doesn't recognise a question it says so instead of guessing. To let it answer any
@@ -47,6 +49,15 @@ Answers come from the current data (5,000 invoices after cleaning, as of 2026-11
 - **MRR** = list price ($49 / $99 / $299) × seats × (1 − discount). Annual invoices get the same
   monthly figure.
 
+**Trade-offs we chose**
+- **Stop rather than guess.** An unknown plan, status, date or amount stops the cleaning with
+  the bad value named. That's slower to get running, but no number is quietly wrong.
+- **Offline templates vs AI.** Without a key, only six reviewed questions are answered, so
+  answers are trustworthy but coverage is narrow. The AI path covers any question, at the cost
+  of needing a key and needing review.
+- **Flag, don't drop.** Ambiguous and future-dated invoices are kept and flagged, so totals stay
+  complete and the doubtful rows stay visible.
+
 ## 5. Known limitations
 - **Customer IDs are unreliable.** There are 3,815 account IDs for only 200 customer names, so
   anything "per account" (questions 2 and 4) is shaky. Our deliberately failing check shows the
@@ -58,6 +69,16 @@ Answers come from the current data (5,000 invoices after cleaning, as of 2026-11
 - **Future-dated invoices:** 95 invoices are dated after 2026-11-29. They are kept and counted
   (and included in question 6's exposure), not removed.
 
+**What happens when something goes wrong (failure modes)**
+- New messy value in a future export → cleaning **stops and names the value**. Add it to
+  `config/settings.yaml` (and the spec) if it's legitimate.
+- Question it can't answer → **"I can't answer that offline"** (or the AI says it can't), never
+  a guess.
+- AI writes a bad or unsafe query → it is **blocked**. The database is opened read-only, only one
+  SELECT query is allowed, and results are capped at 200 rows and 10 seconds. A broken query
+  gets one retry, then a clear error showing the SQL.
+- Any check fails → `python -m app` **exits with an error** and shows the failing step's output.
+
 ## 6. How it was built
 - **Spec first.** The rules were written in [`specs/`](specs/) before the code:
   [`clean_invoices_spec.md`](specs/clean_invoices_spec.md) for cleaning and metrics, and
@@ -68,7 +89,9 @@ Answers come from the current data (5,000 invoices after cleaning, as of 2026-11
 - **[`docs/prompt_log.md`](docs/prompt_log.md)** records every prompt, what the AI produced and
   what was accepted or overridden, and why.
 - **Checks (evals):** 23 cleaning checks, 19 safety checks on the SQL (read-only, one query at a
-  time) and the six questions plus refusal tests. `python -m app.run_all` runs them all.
+  time) and the six questions plus refusal tests. One check is **expected to fail** on purpose
+  ("How many customers churned?"), with its reason recorded: account IDs are unreliable.
+  `python -m app` runs them all.
 - **Architecture diagram:** [`docs/architecture.md`](docs/architecture.md).
 
 ## 7. Next steps with more time
@@ -79,5 +102,5 @@ Answers come from the current data (5,000 invoices after cleaning, as of 2026-11
    agent is tested on phrasing it hasn't seen.
 4. **Decide what future-dated invoices mean** (typos, or scheduled invoices?) and whether they
    should count toward exposure.
-5. **Run `app.run_all` automatically on every change** (CI), so a broken rule is caught before
+5. **Run `python -m app` automatically on every change** (CI), so a broken rule is caught before
    anyone sees a wrong number.

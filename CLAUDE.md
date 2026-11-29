@@ -35,7 +35,8 @@ scripts/             helper scripts
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 python -m app.clean            # writes data\clean\*
-python -m app.run_all          # clean + all three eval suites, one-screen summary, exit 1 on unexpected failure
+python -m app                  # same as python -m app.run_all: clean + all three eval suites,
+                               # one-screen summary, exit 1 on unexpected failure
 ```
 Always run commands from the repo root. Use `pathlib` for every path so the code works on Windows and Linux.
 

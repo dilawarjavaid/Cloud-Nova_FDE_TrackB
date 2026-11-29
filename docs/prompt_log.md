@@ -146,3 +146,20 @@ match pricing; the rest are rounding", which was never verified. It was replaced
 verified report figure: 0 of 5,000 cleaned invoices miss list pricing by more than $1. Also
 fixed refunds to show as a negative number (per the metric definition) and a date typo.
 **Accepted.**
+
+## 2026-11-29 — `python -m app` and rubric audit
+
+**Prompt 11 (trimmed):** Write README if missing; add app/__main__.py so `python -m app` runs
+run_all; audit the repo against the rubric (README contents, CLAUDE.md, prompt log, architecture
+matching the code, specs, evals with one expected fail, a hardening touch, .env.example, no
+secrets); fix gaps, log, commit, push.
+**Claude produced:** `app/__main__.py` (`python -m app` exits 0 with the same summary). README
+already existed (852d28d), so it wasn't rewritten. Audit, with real checks: secret scan of all
+git history (only placeholder matches), `.env` never tracked, `data/clean/` and `.venv/` ignored.
+**Gaps found and fixed:** README had no explicit trade-offs and no failure modes (added both,
+including the guardrails as the hardening touch, and named the expected-fail eval). `python -m
+app` added to README, CLAUDE.md and architecture.md (diagram node + components table).
+**Flagged, not changed:** `claude_code_prompt.md` (my planning file) describes a pytest
+`evals/test_clean.py` that was never built; the evals took a different form
+(`evals/run_*.py`). Left as is because it's my own file.
+**Accepted.**
