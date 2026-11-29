@@ -94,3 +94,4 @@ agent:
   query_timeout_s: 10           # abort a query that runs longer than this
   max_sql_retries: 1            # times a failing query's error is sent back for a fix
   metrics_spec: specs/clean_invoices_spec.md
+  offline_templates: config/sql_templates.yaml   # used when ANTHROPIC_API_KEY is not set

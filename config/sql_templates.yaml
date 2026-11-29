@@ -1,0 +1,102 @@
+# Offline-mode SQL templates (specs/agent_spec.md, "Offline mode").
+# Used only when ANTHROPIC_API_KEY is not set (or --offline is passed).
+#
+# Matching (all lower case, whole words; a trailing * means "word starting with"):
+#   - keywords: a list of groups. A question matches a template only if EVERY group has at
+#     least one of its terms in the question.
+#   - allows: filter terms this template already applies. If the question mentions any
+#     filter term (below) or a year that is not in `allows`, the template is refused,
+#     because answering would silently ignore that filter.
+#   - Exactly one template must match. None or several -> "I can't answer that offline".
+#
+# answer: Python format string over `rows` (list of dicts, one per result row) and
+# `flagged` (comma list of rows where `flag.column` = 1, labelled by `flag.label`, or "none").
+
+filter_terms: [na, north america, emea, apac, latam,
+               starter, pro, professional, enterprise,
+               paid, pending, failed, void, refund*, cancel*,
+               monthly, annual*, yearly]
+year_pattern: '\b(19|20)\d{2}\b'
+
+templates:
+  - name: paid_revenue_2024
+    question: What was our total recognized revenue in USD for paid invoices in 2024?
+    keywords: [[revenue], ["2024"], [paid, recogni*]]
+    allows: ["2024", paid]
+    sql: |
+      SELECT ROUND(SUM(amount_usd), 2) AS paid_revenue_usd
+      FROM invoices
+      WHERE status IN ('paid', 'refunded') AND invoice_year = 2024
+    answer: "Paid revenue for 2024 (paid plus refunded, net of refunds) is ${rows[0][paid_revenue_usd]:,.2f}."
+
+  - name: avg_mrr_by_region
+    question: Which region has the highest average MRR per account?
+    keywords: [[mrr, recurring], [region*]]
+    allows: []
+    sql: |
+      SELECT region, COUNT(*) AS accounts, ROUND(AVG(current_mrr_usd), 2) AS avg_mrr_usd
+      FROM accounts
+      WHERE churned = 0
+      GROUP BY region
+      ORDER BY avg_mrr_usd DESC
+    answer: "{rows[0][region]} has the highest average MRR per non-churned account at ${rows[0][avg_mrr_usd]:,.2f} ({rows[0][accounts]} accounts; counted by account_id, which is unreliable)."
+
+  - name: refunds_total
+    question: How much have we given back in refunds?
+    keywords: [[refund*, given back]]
+    allows: [refund*]
+    sql: |
+      SELECT COUNT(*) AS refunded_invoices, ROUND(SUM(amount_usd), 2) AS refunds_total_usd
+      FROM invoices
+      WHERE status = 'refunded'
+    answer: "Refunds total {rows[0][refunds_total_usd]:,.2f} USD across {rows[0][refunded_invoices]} refunded invoices."
+
+  - name: churn_rate_by_plan
+    question: What's the churn rate among Enterprise accounts vs Starter?
+    keywords: [[churn*], [rate, percent*, share], [enterprise, starter]]
+    allows: [enterprise, starter]
+    sql: |
+      SELECT plan, COUNT(*) AS accounts, SUM(churned) AS churned_accounts,
+             ROUND(100.0 * AVG(churned), 1) AS churn_rate_pct
+      FROM accounts
+      WHERE plan IN ('enterprise', 'starter')
+      GROUP BY plan
+      ORDER BY plan
+    answer: "Churn rate is {rows[0][churn_rate_pct]}% for enterprise ({rows[0][churned_accounts]} of {rows[0][accounts]} accounts) vs {rows[1][churn_rate_pct]}% for starter ({rows[1][churned_accounts]} of {rows[1][accounts]}); counted by account_id, which is unreliable."
+
+  - name: top_accounts_by_revenue
+    question: List the top 5 accounts by revenue, and flag any with CSAT <= 2.
+    keywords: [[top], [account*, customer*], [revenue]]
+    allows: []
+    sql: |
+      WITH by_name AS (
+        SELECT account_name,
+               SUM(CASE WHEN status IN ('paid', 'refunded') THEN amount_usd ELSE 0 END) AS paid_revenue_usd,
+               AVG(csat_score) AS avg_csat
+        FROM invoices
+        GROUP BY account_name
+      )
+      SELECT account_name,
+             ROUND(paid_revenue_usd, 2) AS paid_revenue_usd,
+             ROUND(avg_csat, 2) AS avg_csat,
+             CASE WHEN avg_csat <= 2 THEN 1 ELSE 0 END AS low_csat_flag
+      FROM by_name
+      ORDER BY paid_revenue_usd DESC
+      LIMIT 5
+    flag: {column: low_csat_flag, label: account_name}
+    answer: "{rows[0][account_name]} leads the top 5 by paid revenue at ${rows[0][paid_revenue_usd]:,.2f}; flagged for mean CSAT <= 2: {flagged}."
+
+  - name: pending_failed_exposure
+    question: How many invoices are stuck in pending/failed and what's the exposed $?
+    keywords: [[pending], [failed]]
+    allows: [pending, failed]
+    sql: |
+      SELECT status, COUNT(*) AS invoices, ROUND(SUM(amount_usd), 2) AS exposed_usd
+      FROM invoices
+      WHERE status IN ('pending', 'failed')
+      GROUP BY status
+      UNION ALL
+      SELECT 'total', COUNT(*), ROUND(SUM(amount_usd), 2)
+      FROM invoices
+      WHERE status IN ('pending', 'failed')
+    answer: "{rows[2][invoices]} invoices are pending or failed, exposing ${rows[2][exposed_usd]:,.2f} (pending {rows[1][invoices]} / ${rows[1][exposed_usd]:,.2f}, failed {rows[0][invoices]} / ${rows[0][exposed_usd]:,.2f}); this includes future-dated invoices."
